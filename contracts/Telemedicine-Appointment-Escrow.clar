@@ -4,6 +4,11 @@
 (define-constant ERR_INSUFFICIENT_FUNDS (err u103))
 (define-constant ERR_EXPIRED (err u104))
 
+(define-constant ERR_ALREADY_RATED (err u105))
+(define-constant ERR_INVALID_RATING (err u106))
+(define-constant ERR_NOT_COMPLETED (err u107))
+
+
 (define-data-var next-appointment-id uint u1)
 
 (define-map appointments
@@ -151,4 +156,75 @@
 
 (define-read-only (get-provider-appointments (provider principal))
   (ok provider)
+)
+
+
+(define-map appointment-ratings
+  { appointment-id: uint }
+  { rating: uint, rated-at: uint }
+)
+
+(define-map provider-ratings
+  { provider: principal }
+  {
+    total-ratings: uint,
+    rating-sum: uint,
+    average-rating: uint
+  }
+)
+
+(define-public (rate-provider (appointment-id uint) (rating uint))
+  (let
+    (
+      (appointment (unwrap! (map-get? appointments { appointment-id: appointment-id }) ERR_NOT_FOUND))
+      (current-block stacks-block-height)
+      (provider-principal (get provider appointment))
+      (existing-rating (map-get? appointment-ratings { appointment-id: appointment-id }))
+      (provider-stats (default-to 
+        { total-ratings: u0, rating-sum: u0, average-rating: u0 }
+        (map-get? provider-ratings { provider: provider-principal })
+      ))
+    )
+    (asserts! (is-eq tx-sender (get patient appointment)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get state appointment) "completed") ERR_NOT_COMPLETED)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (is-none existing-rating) ERR_ALREADY_RATED)
+    
+    (map-set appointment-ratings
+      { appointment-id: appointment-id }
+      { rating: rating, rated-at: current-block }
+    )
+    
+    (let
+      (
+        (new-total (+ (get total-ratings provider-stats) u1))
+        (new-sum (+ (get rating-sum provider-stats) rating))
+        (new-average (/ new-sum new-total))
+      )
+      (map-set provider-ratings
+        { provider: provider-principal }
+        {
+          total-ratings: new-total,
+          rating-sum: new-sum,
+          average-rating: new-average
+        }
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-appointment-rating (appointment-id uint))
+  (map-get? appointment-ratings { appointment-id: appointment-id })
+)
+
+(define-read-only (get-provider-rating (provider principal))
+  (map-get? provider-ratings { provider: provider })
+)
+
+(define-read-only (get-provider-average-rating (provider principal))
+  (match (map-get? provider-ratings { provider: provider })
+    stats (get average-rating stats)
+    u0
+  )
 )
