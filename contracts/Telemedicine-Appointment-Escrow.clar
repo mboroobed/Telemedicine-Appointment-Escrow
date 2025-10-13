@@ -8,6 +8,13 @@
 (define-constant ERR_INVALID_RATING (err u106))
 (define-constant ERR_NOT_COMPLETED (err u107))
 
+(define-constant ERR_DISPUTE_EXISTS (err u108))
+(define-constant ERR_DISPUTE_NOT_FOUND (err u109))
+(define-constant ERR_NOT_ARBITRATOR (err u110))
+(define-constant ERR_DISPUTE_RESOLVED (err u111))
+
+(define-data-var contract-owner principal tx-sender)
+(define-data-var next-dispute-id uint u1)
 
 (define-data-var next-appointment-id uint u1)
 
@@ -226,5 +233,129 @@
   (match (map-get? provider-ratings { provider: provider })
     stats (get average-rating stats)
     u0
+  )
+)
+
+(define-map arbitrators
+  { arbitrator: principal }
+  { authorized: bool, cases-resolved: uint }
+)
+
+(define-map disputes
+  { dispute-id: uint }
+  {
+    appointment-id: uint,
+    provider: principal,
+    patient: principal,
+    evidence-uri: (string-ascii 256),
+    status: (string-ascii 20),
+    created-at: uint,
+    resolved-at: (optional uint),
+    resolved-by: (optional principal),
+    resolution: (optional (string-ascii 20))
+  }
+)
+
+(define-map appointment-disputes
+  { appointment-id: uint }
+  { dispute-id: uint }
+)
+
+(define-public (register-arbitrator (arbitrator principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (ok (map-set arbitrators
+      { arbitrator: arbitrator }
+      { authorized: true, cases-resolved: u0 }
+    ))
+  )
+)
+
+(define-public (initiate-dispute (appointment-id uint) (evidence-uri (string-ascii 256)))
+  (let
+    (
+      (appointment (unwrap! (map-get? appointments { appointment-id: appointment-id }) ERR_NOT_FOUND))
+      (existing-dispute (map-get? appointment-disputes { appointment-id: appointment-id }))
+      (dispute-id (var-get next-dispute-id))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get provider appointment)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get state appointment) "pending") ERR_INVALID_STATE)
+    (asserts! (is-none existing-dispute) ERR_DISPUTE_EXISTS)
+    (asserts! (>= current-block (get expires-at appointment)) ERR_INVALID_STATE)
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      {
+        appointment-id: appointment-id,
+        provider: (get provider appointment),
+        patient: (get patient appointment),
+        evidence-uri: evidence-uri,
+        status: "open",
+        created-at: current-block,
+        resolved-at: none,
+        resolved-by: none,
+        resolution: none
+      }
+    )
+    (map-set appointment-disputes
+      { appointment-id: appointment-id }
+      { dispute-id: dispute-id }
+    )
+    (var-set next-dispute-id (+ dispute-id u1))
+    (ok dispute-id)
+  )
+)
+
+(define-public (resolve-dispute (dispute-id uint) (favor-provider bool))
+  (let
+    (
+      (dispute (unwrap! (map-get? disputes { dispute-id: dispute-id }) ERR_DISPUTE_NOT_FOUND))
+      (arbitrator-record (unwrap! (map-get? arbitrators { arbitrator: tx-sender }) ERR_NOT_ARBITRATOR))
+      (appointment (unwrap! (map-get? appointments { appointment-id: (get appointment-id dispute) }) ERR_NOT_FOUND))
+      (escrow (unwrap! (map-get? escrow-balances { appointment-id: (get appointment-id dispute) }) ERR_NOT_FOUND))
+      (current-block stacks-block-height)
+      (resolution-status (if favor-provider "provider" "patient"))
+      (recipient (if favor-provider (get provider dispute) (get patient dispute)))
+    )
+    (asserts! (get authorized arbitrator-record) ERR_NOT_ARBITRATOR)
+    (asserts! (is-eq (get status dispute) "open") ERR_DISPUTE_RESOLVED)
+    
+    (try! (as-contract (stx-transfer? (get amount escrow) tx-sender recipient)))
+    
+    (map-set disputes
+      { dispute-id: dispute-id }
+      (merge dispute {
+        status: "resolved",
+        resolved-at: (some current-block),
+        resolved-by: (some tx-sender),
+        resolution: (some resolution-status)
+      })
+    )
+    (map-set appointments
+      { appointment-id: (get appointment-id dispute) }
+      (merge appointment { state: "disputed-resolved" })
+    )
+    (map-delete escrow-balances { appointment-id: (get appointment-id dispute) })
+    (map-set arbitrators
+      { arbitrator: tx-sender }
+      (merge arbitrator-record { cases-resolved: (+ (get cases-resolved arbitrator-record) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-dispute (dispute-id uint))
+  (map-get? disputes { dispute-id: dispute-id })
+)
+
+(define-read-only (get-appointment-dispute (appointment-id uint))
+  (map-get? appointment-disputes { appointment-id: appointment-id })
+)
+
+(define-read-only (is-arbitrator (arbitrator principal))
+  (match (map-get? arbitrators { arbitrator: arbitrator })
+    record (get authorized record)
+    false
   )
 )
