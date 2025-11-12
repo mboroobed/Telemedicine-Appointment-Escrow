@@ -13,6 +13,12 @@
 (define-constant ERR_NOT_ARBITRATOR (err u110))
 (define-constant ERR_DISPUTE_RESOLVED (err u111))
 
+(define-constant ERR_EMERGENCY_REQUEST_EXISTS (err u112))
+(define-constant ERR_EMERGENCY_REQUEST_NOT_FOUND (err u113))
+(define-constant ERR_EMERGENCY_DELAY_NOT_MET (err u114))
+
+(define-data-var emergency-withdrawal-delay uint u144)
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var next-dispute-id uint u1)
 
@@ -356,6 +362,91 @@
 (define-read-only (is-arbitrator (arbitrator principal))
   (match (map-get? arbitrators { arbitrator: arbitrator })
     record (get authorized record)
+    false
+  )
+)
+
+
+(define-map emergency-withdrawals
+  { appointment-id: uint }
+  {
+    requested-by: principal,
+    requested-at: uint,
+    executable-at: uint
+  }
+)
+
+(define-public (request-emergency-withdrawal (appointment-id uint))
+  (let
+    (
+      (appointment (unwrap! (map-get? appointments { appointment-id: appointment-id }) ERR_NOT_FOUND))
+      (existing-request (map-get? emergency-withdrawals { appointment-id: appointment-id }))
+      (current-block stacks-block-height)
+      (delay-blocks (var-get emergency-withdrawal-delay))
+      (executable-at (+ current-block delay-blocks))
+    )
+    (asserts! (is-eq tx-sender (get provider appointment)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get state appointment) "pending") ERR_INVALID_STATE)
+    (asserts! (< current-block (get expires-at appointment)) ERR_EXPIRED)
+    (asserts! (is-none existing-request) ERR_EMERGENCY_REQUEST_EXISTS)
+    
+    (map-set emergency-withdrawals
+      { appointment-id: appointment-id }
+      {
+        requested-by: tx-sender,
+        requested-at: current-block,
+        executable-at: executable-at
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-emergency-withdrawal (appointment-id uint))
+  (let
+    (
+      (appointment (unwrap! (map-get? appointments { appointment-id: appointment-id }) ERR_NOT_FOUND))
+      (escrow (unwrap! (map-get? escrow-balances { appointment-id: appointment-id }) ERR_NOT_FOUND))
+      (emergency-request (unwrap! (map-get? emergency-withdrawals { appointment-id: appointment-id }) ERR_EMERGENCY_REQUEST_NOT_FOUND))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get requested-by emergency-request)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (get state appointment) "pending") ERR_INVALID_STATE)
+    (asserts! (>= current-block (get executable-at emergency-request)) ERR_EMERGENCY_DELAY_NOT_MET)
+    
+    (try! (as-contract (stx-transfer? (get amount escrow) tx-sender (get provider appointment))))
+    
+    (map-set appointments
+      { appointment-id: appointment-id }
+      (merge appointment {
+        state: "emergency-released",
+        completed-at: (some current-block)
+      })
+    )
+    (map-delete escrow-balances { appointment-id: appointment-id })
+    (map-delete emergency-withdrawals { appointment-id: appointment-id })
+    (ok true)
+  )
+)
+
+(define-public (cancel-emergency-request (appointment-id uint))
+  (let
+    (
+      (emergency-request (unwrap! (map-get? emergency-withdrawals { appointment-id: appointment-id }) ERR_EMERGENCY_REQUEST_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get requested-by emergency-request)) ERR_UNAUTHORIZED)
+    (map-delete emergency-withdrawals { appointment-id: appointment-id })
+    (ok true)
+  )
+)
+
+(define-read-only (get-emergency-withdrawal (appointment-id uint))
+  (map-get? emergency-withdrawals { appointment-id: appointment-id })
+)
+
+(define-read-only (is-emergency-executable (appointment-id uint))
+  (match (map-get? emergency-withdrawals { appointment-id: appointment-id })
+    request (>= stacks-block-height (get executable-at request))
     false
   )
 )
